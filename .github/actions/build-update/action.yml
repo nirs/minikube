@@ -1,0 +1,93 @@
+# Apply the caller's update script to the approved commit using the build's
+# artifact metadata, then push the result to the PR branch.
+#
+# The caller job must have contents: write for the fork fallback, and pass the
+# bot PAT used for upstream pushes. See kicbase.yml for an example that updates
+# the image reference and package list.
+
+name: PR update
+description: Apply a trusted update script and push it to the PR branch
+
+inputs:
+  head_sha:
+    description: 'Pinned pull request head commit that was built'
+    required: true
+  head_repo:
+    description: 'Repository that owns the PR head (owner/name). The push goes here, not to the base repo.'
+    required: true
+  head_ref:
+    description: 'Branch to push to in head_repo'
+    required: true
+  artifact:
+    description: 'Build metadata as JSON, available to update_script as ARTIFACT'
+    required: true
+  update_script:
+    description: 'Trusted shell that writes the new reference into the PR checkout.'
+    required: true
+  target:
+    description: 'Build target, e.g. kicbase'
+    required: true
+  minikube_bot_pat:
+    description: 'Bot PAT used to push upstream. Empty in a fork, which uses github.token.'
+    required: false
+
+outputs:
+  update_head_sha:
+    description: 'Commit the update was pushed as'
+    value: ${{ steps.push.outputs.update_head_sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout PR
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      with:
+        repository: ${{ inputs.head_repo }}
+        ref: refs/heads/${{ inputs.head_ref }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Verify PR branch still points to the approved commit
+      shell: bash
+      env:
+        HEAD_SHA: ${{ inputs.head_sha }}
+      run: |
+        if [ "$(git rev-parse HEAD)" != "${HEAD_SHA}" ]; then
+          echo "::error::PR HEAD ($(git rev-parse HEAD)) does not match the pinned commit (${HEAD_SHA})" && exit 1
+        fi
+
+    # Runs without a token in the environment. The script comes from the
+    # caller workflow (default branch for issue_comment), not from the PR.
+    - name: Apply update
+      shell: bash
+      env:
+        ARTIFACT: ${{ inputs.artifact }}
+        UPDATE_SCRIPT: ${{ inputs.update_script }}
+      run: bash -euo pipefail -c "${UPDATE_SCRIPT}"
+
+    - name: Commit and push updated reference
+      id: push
+      shell: bash
+      env:
+        # Non-empty fallback: gh treats an empty GH_TOKEN as unset and
+        # would otherwise fall back to GITHUB_TOKEN.
+        MINIKUBE_BOT_PAT: ${{ inputs.minikube_bot_pat || 'missing minikube bot pat' }}
+        # Deliberately not named GITHUB_TOKEN: gh falls back to it when
+        # GH_TOKEN is empty.
+        FORK_GITHUB_TOKEN: ${{ github.token }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        # Select by repository: MINIKUBE_BOT_PAT exists only in the canonical
+        # repo; a fork has no bot PAT and uses its own GITHUB_TOKEN for its own
+        # PR branch.
+        if [ "${GITHUB_REPOSITORY}" = "kubernetes/minikube" ]; then
+          export GH_TOKEN="${MINIKUBE_BOT_PAT}"
+        else
+          export GH_TOKEN="${FORK_GITHUB_TOKEN}"
+        fi
+        gh auth setup-git
+        git config user.name "minikube-bot"
+        git config user.email "20374350+minikube-bot@users.noreply.github.com"
+        git commit -am "Update ${TARGET} reference"
+        git push
+        echo "update_head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

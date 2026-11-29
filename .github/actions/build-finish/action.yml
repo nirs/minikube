@@ -1,0 +1,121 @@
+# Report build and update outcomes through commit statuses and a PR comment,
+# without checking out PR code. Call even when an approved build fails or is
+# cancelled; see the finish job in kicbase.yml.
+
+name: PR build finish
+description: Report build and update outcomes on the PR
+
+inputs:
+  pr_number:
+    description: 'Pull request number'
+    required: true
+  target:
+    description: 'Build target, e.g. kicbase'
+    required: true
+  build_head_sha:
+    description: 'Approved PR commit that was built'
+    required: true
+  update_head_sha:
+    description: 'Commit pushed by update, empty if none was pushed'
+    required: true
+  build_outcome:
+    description: 'Result of the build job'
+    required: true
+  update_outcome:
+    description: 'Result of the update job'
+    required: true
+  update_recovery:
+    description: 'Manual recovery commands when the build succeeded but the update failed'
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Report success
+      if: inputs.build_outcome == 'success' && inputs.update_outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        TARGET: ${{ inputs.target }}
+        BUILD_HEAD_SHA: ${{ inputs.build_head_sha }}
+        UPDATE_HEAD_SHA: ${{ inputs.update_head_sha }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        # The PR shows statuses on its current head, which is now the update commit.
+        for STATUS_SHA in "${BUILD_HEAD_SHA}" "${UPDATE_HEAD_SHA}"; do
+          gh api --silent -X POST "repos/${GITHUB_REPOSITORY}/statuses/${STATUS_SHA}" \
+            -f state=success -f context="${TARGET^} / build" -f target_url="${RUN_URL}" \
+            -f description="Built ${TARGET} and updated the PR"
+        done
+        PR_AUTHOR=$(gh pr view "${PR_NUMBER}" --json author --jq '.author.login')
+        gh pr comment "${PR_NUMBER}" --body "Hi @${PR_AUTHOR}, we have updated your PR with the newly built ${TARGET} reference in ${UPDATE_HEAD_SHA}.
+        Pull the changes locally if you want to test with them or update your PR further.
+
+        Build logs: ${RUN_URL}"
+
+    - name: Report build failure
+      if: inputs.build_outcome != 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        TARGET: ${{ inputs.target }}
+        BUILD_HEAD_SHA: ${{ inputs.build_head_sha }}
+        BUILD_OUTCOME: ${{ inputs.build_outcome }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        if [ "${BUILD_OUTCOME}" = "cancelled" ]; then
+          STATE=error
+          DESCRIPTION="Build was cancelled"
+          BODY="Building ${TARGET} was cancelled, most likely by a newer request."
+        else
+          STATE=failure
+          DESCRIPTION="Building ${TARGET} failed"
+          BODY="Building ${TARGET} failed: see the build logs."
+        fi
+        PR_AUTHOR=$(gh pr view "${PR_NUMBER}" --json author --jq '.author.login')
+        gh api --silent -X POST "repos/${GITHUB_REPOSITORY}/statuses/${BUILD_HEAD_SHA}" \
+          -f state="${STATE}" -f context="${TARGET^} / build" -f target_url="${RUN_URL}" \
+          -f description="${DESCRIPTION:0:140}"
+        gh pr comment "${PR_NUMBER}" --body "Hi @${PR_AUTHOR}, ${BODY}
+
+        Build logs: ${RUN_URL}"
+
+    - name: Report update failure
+      if: inputs.build_outcome == 'success' && inputs.update_outcome != 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        TARGET: ${{ inputs.target }}
+        BUILD_HEAD_SHA: ${{ inputs.build_head_sha }}
+        UPDATE_OUTCOME: ${{ inputs.update_outcome }}
+        UPDATE_RECOVERY: ${{ inputs.update_recovery }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        if [ "${UPDATE_OUTCOME}" = "cancelled" ]; then
+          STATE=error
+          DESCRIPTION="Update was cancelled"
+          BODY="Updating the ${TARGET} reference was cancelled, most likely by a newer request."
+        else
+          STATE=failure
+          DESCRIPTION="Built ${TARGET} but failed to update the PR"
+          BODY="We built ${TARGET} but failed to update your PR."
+          if [ -n "${UPDATE_RECOVERY}" ]; then
+            BODY="${BODY}
+        Please run the following commands and push manually:
+
+        ${UPDATE_RECOVERY}"
+          fi
+        fi
+        PR_AUTHOR=$(gh pr view "${PR_NUMBER}" --json author --jq '.author.login')
+        gh api --silent -X POST "repos/${GITHUB_REPOSITORY}/statuses/${BUILD_HEAD_SHA}" \
+          -f state="${STATE}" -f context="${TARGET^} / build" -f target_url="${RUN_URL}" \
+          -f description="${DESCRIPTION:0:140}"
+        gh pr comment "${PR_NUMBER}" --body "Hi @${PR_AUTHOR}, ${BODY}
+
+        Build logs: ${RUN_URL}"

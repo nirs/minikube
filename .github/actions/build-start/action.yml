@@ -1,0 +1,177 @@
+# Authorize a build requested by PR comment or manual dispatch. Downstream jobs
+# build the approved head_sha, not the branch tip at the time the build runs.
+# The caller validates all workflow_dispatch inputs before invoking this action.
+# The caller job must have the guard condition and permissions:
+#
+#   start:
+#     if: |
+#       github.event_name == 'workflow_dispatch' ||
+#       (github.event.issue.pull_request != null && ...)
+#     permissions:
+#       contents: read
+#       statuses: write
+#       pull-requests: write
+#     steps:
+#       - id: start
+#         uses: ./.github/actions/build-start
+#         with:
+#           pr_number: ${{ steps.input.outputs.pr_number }}
+#           target: kicbase
+#           command: ok-to-build-image
+#
+# Resolve and verify the PR head before checking out any PR code. Downstream
+# jobs use the action outputs, for example:
+#
+#   head_sha: ${{ steps.start.outputs.head_sha }}
+#   head_repo: ${{ steps.start.outputs.head_repo }}
+#   head_ref: ${{ steps.start.outputs.head_ref }}
+
+name: PR build guard
+description: Authorize a PR build and resolve the approved head commit
+
+inputs:
+  pr_number:
+    description: 'Validated pull request number'
+    required: true
+  target:
+    description: 'Build target, e.g. kicbase'
+    required: true
+  command:
+    description: 'Issue comment command that starts the build, e.g. /build-kicbase'
+    required: true
+
+outputs:
+  head_sha:
+    description: 'Pinned pull request head commit'
+    value: ${{ steps.pr.outputs.head_sha }}
+  head_repo:
+    description: 'Repository that owns the pull request head (owner/name)'
+    value: ${{ steps.pr.outputs.head_repo }}
+  head_ref:
+    description: 'Pull request head branch'
+    value: ${{ steps.pr.outputs.head_ref }}
+
+runs:
+  using: composite
+  steps:
+    - name: Verify comment author is in OWNERS
+      if: >-
+        github.event_name == 'issue_comment' &&
+        github.event.comment.user.login != 'minikube-bot' &&
+        github.event.comment.author_association != 'OWNER'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        COMMENT_USER: ${{ github.event.comment.user.login }}
+      run: |
+        gh api "repos/${GITHUB_REPOSITORY}/contents/OWNERS" \
+          -H "Accept: application/vnd.github.raw" > OWNERS
+
+        owners=$(yq '.reviewers[], .approvers[]' OWNERS)
+
+        if ! grep -Fqix -- "${COMMENT_USER}" <<< "${owners}"; then
+          echo "User ${COMMENT_USER} is not in OWNERS reviewers or approvers"
+          exit 1
+        fi
+
+    # Resolves the PR head from the API and pins the rest of the run to that exact
+    # commit. No code from the PR runs in this step.
+    - name: Resolve and verify PR head
+      id: pr
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        COMMENT_BODY: ${{ github.event.comment.body }}
+        COMMENT_AT: ${{ github.event.comment.created_at }}
+        COMMAND: ${{ inputs.command }}
+        TARGET: ${{ inputs.target }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        HEAD_SHA=$(gh pr view "${PR_NUMBER}" --json headRefOid --jq '.headRefOid')
+        HEAD_REF=$(gh pr view "${PR_NUMBER}" --json headRefName --jq '.headRefName')
+        PR_REPO=$(gh pr view "${PR_NUMBER}" --json headRepositoryOwner,headRepository --jq '.headRepositoryOwner.login + "/" + .headRepository.name')
+        {
+          echo "head_sha=${HEAD_SHA}"
+          echo "head_repo=${PR_REPO}"
+          echo "head_ref=${HEAD_REF}"
+        } >> "$GITHUB_OUTPUT"
+        echo "Resolved PR #${PR_NUMBER} head: ${HEAD_SHA} (${PR_REPO})"
+
+        gh api --silent -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+          -f state=pending -f context="${TARGET^} / build" -f target_url="${RUN_URL}" \
+          -f description="Building ${TARGET}..."
+
+        # fail <short reason shown in the PR status (max 140 chars)> [details for the log]
+        fail() {
+          echo "failure_reason=$1" >> "$GITHUB_OUTPUT"
+          echo "::error::$1 ${2:-}"
+          exit 1
+        }
+
+        # The build runs code from the PR and pushes to a registry, so make sure the
+        # commit being built is the one the approver looked at. PRs from minikube-bot's
+        # fork can only be pushed to by maintainers, so they are exempt.
+        if [ "${GITHUB_EVENT_NAME}" = "issue_comment" ] && [ "${PR_REPO}" != "minikube-bot/minikube" ]; then
+          APPROVED_SHA=$(echo "${COMMENT_BODY}" | tr -d '\r' | awk -v cmd="${COMMAND}" 'index($0, cmd) {print $2; exit}')
+          if [ -n "${APPROVED_SHA}" ]; then
+            if [ "${HEAD_SHA}" != "${APPROVED_SHA}" ]; then
+              fail "PR head does not match the approved SHA; comment ${COMMAND} again" "head=${HEAD_SHA} approved=${APPROVED_SHA}"
+            fi
+            exit 0
+          fi
+          # The head must have been pushed before the approval comment was written,
+          # and the branch must not have been force pushed since. Both timestamps
+          # are set by GitHub, so the PR author cannot forge them. Workflow runs are
+          # created a few seconds after a push, so a comment made within seconds of
+          # a push is rejected too (fail closed).
+          LATE_FORCE_PUSH=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events?per_page=100" \
+            --jq ".[] | select(.event == \"head_ref_force_pushed\" and .created_at > \"${COMMENT_AT}\") | .created_at" | head -n1)
+          if [ -n "${LATE_FORCE_PUSH}" ]; then
+            fail "PR was force pushed after the approval comment; comment ${COMMAND} again" "force_pushed=${LATE_FORCE_PUSH} comment=${COMMENT_AT}"
+          fi
+          # Every PR event (open, push, reopen) creates workflow runs for the head SHA at that moment.
+          LAST_PUSHED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&per_page=100" \
+            --jq '[.workflow_runs[].created_at] | max // empty')
+          if [ -z "${LAST_PUSHED_AT}" ]; then
+            fail "Could not determine when the PR head was pushed; comment ${COMMAND} ${HEAD_SHA:0:12}" "head=${HEAD_SHA} (no pull_request workflow runs found)"
+          fi
+          if [ "${LAST_PUSHED_AT}" \> "${COMMENT_AT}" ]; then
+            fail "PR head was pushed after the approval comment; comment ${COMMAND} again" "head=${HEAD_SHA} pushed=${LAST_PUSHED_AT} comment=${COMMENT_AT}"
+          fi
+        fi
+
+    - name: Report guard failure
+      if: failure() || cancelled()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        FAILURE_REASON: ${{ steps.pr.outputs.failure_reason }}
+        JOB_STATUS: ${{ job.status }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        TARGET: ${{ inputs.target }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        # Nothing to attach a status or a comment to yet (for example the OWNERS
+        # check failed). Stay silent instead of spamming the issue.
+        if [ -z "${HEAD_SHA}" ]; then
+          exit 0
+        fi
+        PR_AUTHOR=$(gh pr view "${PR_NUMBER}" --json author --jq '.author.login')
+        if [ "${JOB_STATUS}" = "cancelled" ]; then
+          STATE=error
+          DESCRIPTION="Build was cancelled"
+          BODY="Building ${TARGET} for this PR was cancelled."
+        else
+          STATE=failure
+          DESCRIPTION="${FAILURE_REASON:-Building ${TARGET} failed}"
+          BODY="Hi @${PR_AUTHOR}, building ${TARGET} failed: ${FAILURE_REASON:-see the build logs}."
+        fi
+        # Status descriptions are limited to 140 characters.
+        gh api --silent -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+          -f state="${STATE}" -f context="${TARGET^} / build" -f target_url="${RUN_URL}" \
+          -f description="${DESCRIPTION:0:140}"
+        gh pr comment "${PR_NUMBER}" --body "${BODY}
+
+        Build logs: ${RUN_URL}"
