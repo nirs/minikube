@@ -34,7 +34,7 @@ DEB_REVISION ?= 0
 RPM_VERSION ?= $(DEB_VERSION)
 RPM_REVISION ?= 0
 
-# used by hack/jenkins/release_build_and_upload.sh, see also BUILD_IMAGE below
+# used by the ISO build/release scripts, see also BUILD_IMAGE below
 # update this only by running `make update-golang-version`
 GO_VERSION ?= 1.27.4
 # set GOTOOLCHAIN to GO_VERSION to override any toolchain version specified in
@@ -944,10 +944,6 @@ update-gopogh-version: ## update gopogh version
 .PHONY: update-gotestsum-version
 update-gotestsum-version:
 	cd hack && go run update/gotestsum_version/gotestsum_version.go
-
-.PHONY: update-gh-version
-update-gh-version:
-	cd hack && go run update/gh_version/gh_version.go
 
 .PHONY: update-docsy-version
 update-docsy-version:
