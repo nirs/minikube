@@ -24,14 +24,14 @@ import (
 
 const (
 	// Version is the current version of kic
-	Version = "v0.0.51-1797667933-24311"
+	Version = "v0.0.51-1797881108-28"
 
 	// SHA of the kic base image
-	baseImageSHA = "3451c5f8f43626464f665bacf8db79f783598cfa7082090d860d6a871e248e0f"
+	baseImageSHA = "4ffe294b775b72fcdc3b09d15943e56abe24be5932092b820ee4d73fc50c5134"
 	// The name of the GCR kicbase repository
-	gcrRepo = "docker.io/kicbase/build"
+	gcrRepo = "quay.io/nirsof/build/kicbase"
 	// The name of the Dockerhub kicbase repository
-	dockerhubRepo = "docker.io/kicbase/build"
+	dockerhubRepo = "quay.io/nirsof/build/kicbase"
 )
 
 var (
