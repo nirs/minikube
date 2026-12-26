@@ -202,3 +202,28 @@ func TestISOAllSourcesFail(t *testing.T) {
 		t.Errorf("ISO was cached after a failed download: %v", err)
 	}
 }
+
+// TestISOUppercaseScheme checks that http and https sources with an uppercase
+// scheme are downloaded and cached, since url.Parse makes the scheme lowercase.
+func TestISOUppercaseScheme(t *testing.T) {
+	for _, source := range []string{
+		"HTTPS://example.com/minikube-v1.40.0-amd64.iso",
+		"HTTP://example.com/minikube-v1.40.0-amd64.iso",
+	} {
+		t.Run(source, func(t *testing.T) {
+			setupTestMiniHome(t)
+			DownloadMock = func(src, dst string) error {
+				if src != source {
+					t.Errorf("downloaded %q, want %q", src, source)
+				}
+				return os.WriteFile(dst, []byte("iso"), 0o644)
+			}
+
+			got, err := ISO(Artifact{Sources: []string{source}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkISO(t, got, "iso")
+		})
+	}
+}
