@@ -1,9 +1,9 @@
 {
-  "version": "v0.0.51-1797875850-24318",
+  "version": "v1.39.0-1798245311-30",
   "sources": [
-    "oci://quay.io/minikube/build/kicbase"
+    "oci://quay.io/nirsof/build/kicbase"
   ],
   "digests": {
-    "index": "sha256:9c009d84b86bba96eb8747e197656eade5189fcd5e9c3401cbc96cabcf323358"
+    "index": "sha256:347ac4c61cdf274c529c73fd014b9cc1280a82f39541335c5e5abf3a9bd5da68"
   }
 }
