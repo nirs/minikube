@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"k8s.io/minikube/pkg/minikube/detect"
@@ -65,6 +66,66 @@ func TestISOArtifact(t *testing.T) {
 	}
 	if got := ISOArtifact(); !reflect.DeepEqual(got, want) {
 		t.Errorf("ISOArtifact() =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestArtifactFromURLs(t *testing.T) {
+	isoPath := filepath.Join(t.TempDir(), "minikube.iso")
+	if err := os.WriteFile(isoPath, []byte("iso"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := testValid.Sources[0]
+	urls := []string{
+		repo + "@" + testValid.Digests.Index,
+		repo + ":" + testValid.Version,
+		"OCI://quay.io/minikube/test/iso:" + testValid.Version,
+		"http://example.com/minikube.iso",
+		"https://example.com/minikube.iso?token=x",
+		"HTTP://example.com/minikube.iso",
+		"HTTPS://example.com/minikube.iso",
+		fileURI(isoPath),
+	}
+	got, err := ArtifactFromURLs(urls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Artifact{Sources: urls}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ArtifactFromURLs() = %+v, want %+v", got, want)
+	}
+}
+
+func TestArtifactFromURLsInvalid(t *testing.T) {
+	repo := testValid.Sources[0]
+	type testCase struct {
+		name string
+		urls []string
+		want string
+	}
+	cases := []testCase{
+		{"no sources", nil, "no sources"},
+		{"bad URL escape", []string{"https://example.com/%zz"}, "invalid URL escape"},
+		{"HTTPS missing host", []string{"https:///minikube.iso"}, "missing host"},
+		{"HTTP missing host", []string{"http:///minikube.iso"}, "missing host"},
+		{"OCI port without host", []string{"oci://:5000/minikube/iso:v1"}, "missing host"},
+		{"OCI missing tag or digest", []string{repo}, "missing tag or digest"},
+		{"OCI digest too short", []string{repo + "@sha256:abc"}, "invalid digest"},
+		{"OCI tag contains a slash", []string{repo + ":v1/40"}, "invalid tag"},
+		{"unsupported FTP scheme", []string{"ftp://example.com/minikube.iso"}, "unsupported URL"},
+		{"unsupported Docker scheme", []string{"docker://quay.io/minikube/iso:v1.40.0"}, "unsupported URL"},
+		{"missing scheme", []string{"minikube.iso"}, "unsupported URL"},
+		{"missing file", []string{fileURI(filepath.Join(t.TempDir(), "missing.iso"))}, "failed to open file"},
+		{"relative file", []string{"file:minikube.iso"}, "expected an absolute path"},
+	}
+	if runtime.GOOS == "windows" {
+		cases = append(cases, testCase{"drive-relative file", []string{"file:///C:minikube.iso"}, "expected an absolute path"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ArtifactFromURLs(tc.urls); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ArtifactFromURLs() error = %v, want error containing %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -153,8 +214,9 @@ func TestISODigest(t *testing.T) {
 		return os.WriteFile(dst, []byte("iso"), 0o644)
 	}
 
-	// The digest is used instead of the external checksum.
+	// The digest is used instead of the external checksum for a built-in artifact.
 	iso := Artifact{
+		Version:          "v1.40.0",
 		Sources:          []string{testISOURL},
 		Digests:          &Digests{Image: "sha256:abc"},
 		externalChecksum: true,

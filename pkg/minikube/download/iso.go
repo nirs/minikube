@@ -31,10 +31,12 @@ import (
 
 	"k8s.io/klog/v2"
 	"k8s.io/minikube/pkg/minikube/detect"
+	"k8s.io/minikube/pkg/minikube/localpath"
 	"k8s.io/minikube/pkg/minikube/out"
 	"k8s.io/minikube/pkg/minikube/style"
 	"k8s.io/minikube/pkg/util/lock"
 	"k8s.io/minikube/pkg/version"
+	"oras.land/oras-go/v2/registry"
 )
 
 const fileScheme = "file"
@@ -79,6 +81,8 @@ type Digests struct {
 }
 
 // Artifact describes an artifact to download for the current architecture.
+// Use ArtifactFromURLs for user input. Callers that construct an Artifact
+// directly are responsible for providing valid sources and metadata.
 type Artifact struct {
 	Version string   `json:"version,omitempty" yaml:"version,omitempty"`
 	Sources []string `json:"sources" yaml:"sources"`
@@ -92,6 +96,57 @@ type Artifact struct {
 	// file next to it when there are no digests. Only built-in legacy
 	// sources use it.
 	externalChecksum bool
+}
+
+// ArtifactFromURLs validates user-provided URLs and returns an artifact
+// without resolving its sources. OCI URLs must include a tag or digest.
+func ArtifactFromURLs(urls []string) (Artifact, error) {
+	if len(urls) == 0 {
+		return Artifact{}, errors.New("no sources")
+	}
+
+	for _, s := range urls {
+		// All sources must be URLs
+		u, err := url.Parse(s)
+		if err != nil {
+			return Artifact{}, fmt.Errorf("invalid URL %q: %w", s, err)
+		}
+
+		switch u.Scheme {
+		case fileScheme:
+			path, err := localpath.FromURL(u)
+			if err != nil {
+				return Artifact{}, fmt.Errorf("invalid URL %q: %w", s, err)
+			}
+			if !filepath.IsAbs(path) {
+				return Artifact{}, fmt.Errorf("invalid URL %q: expected an absolute path", s)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return Artifact{}, fmt.Errorf("failed to open file for reading: %w", err)
+			}
+			f.Close()
+		case "http", "https":
+			if u.Hostname() == "" {
+				return Artifact{}, fmt.Errorf("invalid URL %q: missing host", s)
+			}
+		case "oci":
+			// Work around an ORAS bug: ParseReference accepts a port without a hostname (e.g. :5000).
+			if u.Hostname() == "" {
+				return Artifact{}, fmt.Errorf("invalid OCI URL %q: missing host", s)
+			}
+			ref, err := registry.ParseReference(u.Host + u.Path)
+			if err != nil {
+				return Artifact{}, fmt.Errorf("invalid OCI URL %q: %w", s, err)
+			}
+			if ref.Reference == "" {
+				return Artifact{}, fmt.Errorf("missing tag or digest: %q", s)
+			}
+		default:
+			return Artifact{}, fmt.Errorf("unsupported URL %q: scheme must be oci, https, http or file", s)
+		}
+	}
+	return Artifact{Sources: urls}, nil
 }
 
 // isoTemplates are the built-in ISO URLs, with {version} and {arch}
@@ -121,11 +176,8 @@ func ISOArtifact() Artifact {
 // ISO downloads the ISO from the first source in iso that works and returns
 // a local file:// URL for it. A file:// URL is returned unchanged.
 func ISO(iso Artifact) (string, error) {
-	if !iso.Resolved() {
-		if err := iso.Resolve(context.Background()); err != nil {
-			return "", err
-		}
-		klog.Infof("Resolved ISO: version=%s index=%s sources=%v", iso.Version, iso.Digests.Index, iso.Sources)
+	if err := iso.Resolve(context.Background()); err != nil {
+		return "", err
 	}
 
 	errs := map[string]string{}
@@ -195,7 +247,7 @@ func downloadISO(source string, iso Artifact) (string, error) {
 	out.Step(style.ISODownload, "Downloading VM boot image ...")
 
 	if u.Scheme == "oci" {
-		err = downloadOCI(context.Background(), source, iso, dst)
+		err = downloadOCI(context.Background(), u, iso, dst)
 	} else {
 		err = downloadHTTP(source, iso, dst)
 	}

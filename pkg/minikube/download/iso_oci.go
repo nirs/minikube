@@ -26,15 +26,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/blang/semver/v4"
-	"github.com/distribution/reference"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
 
 	"k8s.io/minikube/pkg/minikube/detect"
@@ -61,35 +60,7 @@ type ociSource struct {
 	index string
 }
 
-// isOCI tells if source is an oci:// URL. url.Parse makes the scheme lowercase.
-func isOCI(source string) bool {
-	u, err := url.Parse(source)
-	return err == nil && u.Scheme == "oci"
-}
-
-// parseOCISource returns the registry reference of an oci:// source, like
-// quay.io/minikube/iso:v1.40.0.
-func parseOCISource(source string) (reference.Named, error) {
-	u, err := url.Parse(source)
-	if err != nil {
-		return nil, fmt.Errorf("invalid OCI URL %q: %w", source, err)
-	}
-	if u.Scheme != "oci" {
-		return nil, fmt.Errorf("not an OCI source: %q", source)
-	}
-	ref := u.Host + u.Path
-	parsed, err := reference.Parse(ref)
-	if err != nil {
-		return nil, fmt.Errorf("invalid registry reference %q: %w", ref, err)
-	}
-	named, ok := parsed.(reference.Named)
-	if !ok {
-		return nil, fmt.Errorf("invalid registry reference %q: missing repository", ref)
-	}
-	return named, nil
-}
-
-// newRepository returns the registry repository for ref.
+// newRepository returns the registry repository for ref. ISO pulls are anonymous.
 func newRepository(ref string, useHTTP bool) (*remote.Repository, error) {
 	repo, err := remote.NewRepository(ref)
 	if err != nil {
@@ -99,84 +70,82 @@ func newRepository(ref string, useHTTP bool) (*remote.Repository, error) {
 	return repo, nil
 }
 
-// Resolved tells if an artifact contains all metadata for downloading. An
-// artifact with oci:// sources needs the version to find the cache file, and
-// the index digest to download the same image from all sources.
-func (a *Artifact) Resolved() bool {
-	if a.Version != "" && a.Digests != nil && a.Digests.Index != "" {
-		return true
-	}
-	return !slices.ContainsFunc(a.Sources, isOCI)
-}
-
-// Resolve resolves the version and the index digest from the oci:// sources,
-// and removes the tag or digest from the sources. A source that cannot be
-// resolved is dropped. Fails if the sources do not refer to the same image, or
-// no source is left.
+// Resolve fills in the version and index digest for user-provided OCI sources
+// and removes their tags or digests. Artifacts with a known version do not need
+// resolution; artifacts without a version must also start without digests.
+// Malformed URLs fail immediately. Unresolvable OCI sources are dropped and
+// logged if other sources remain. Resolution fails if the sources disagree
+// or no source is left.
 func (a *Artifact) Resolve(ctx context.Context) error {
-	version := a.Version
-	var digests Digests
-	if a.Digests != nil {
-		digests = *a.Digests
+	if a.Version != "" {
+		return nil
 	}
+	if a.Digests != nil {
+		return errors.New("cannot resolve an artifact with digests but no version")
+	}
+
+	var version string
+	var digests *Digests
 
 	var sources []string
 	var errs []error
 	for _, s := range a.Sources {
-		if !isOCI(s) {
+		u, err := url.Parse(s)
+		if err != nil {
+			return fmt.Errorf("invalid URL %q: %w", s, err)
+		}
+		if u.Scheme != "oci" {
 			sources = append(sources, s)
 			continue
 		}
-		r, err := resolveOCI(ctx, s, version, digests.Index, a.UseHTTP)
+		r, err := resolveOCIURL(ctx, u, a.UseHTTP)
 		if err != nil {
-			klog.Warningf("Unable to resolve %s: %v", s, err)
 			errs = append(errs, fmt.Errorf("%s: %w", s, err))
 			continue
 		}
-		if version == "" {
+		if digests == nil {
 			version = r.version
-		} else if r.version != version {
-			return fmt.Errorf("%s: ISO version %s, want %s", s, r.version, version)
-		}
-		if digests.Index == "" {
-			digests.Index = r.index
-		} else if r.index != digests.Index {
-			return fmt.Errorf("%s: index digest %s, want %s", s, r.index, digests.Index)
+			digests = &Digests{Index: r.index}
+			klog.Infof("Resolved ISO source %s: version=%s index=%s", s, version, digests.Index)
+		} else {
+			if version != r.version {
+				return fmt.Errorf("version mismatch for %q: got %s, want %s", s, r.version, version)
+			}
+			if digests.Index != r.index {
+				return fmt.Errorf("index digest mismatch for %q: got %s, want %s", s, r.index, digests.Index)
+			}
 		}
 		sources = append(sources, r.source)
 	}
+
 	if len(sources) == 0 {
-		return fmt.Errorf("unable to resolve ISO sources: %w", errors.Join(errs...))
+		if err := errors.Join(errs...); err != nil {
+			return fmt.Errorf("unable to resolve ISO sources: %w", err)
+		}
+		return errors.New("unable to resolve ISO sources")
+	}
+	for _, err := range errs {
+		klog.Warningf("Skipping unresolved OCI source: %v", err)
 	}
 
 	a.Version = version
 	a.Sources = sources
-	a.Digests = &digests
+	a.Digests = digests
+
 	return nil
 }
 
-// resolveOCI fetches the index of an oci:// source. A source without a tag or
-// digest uses the index digest or the version, if known.
-func resolveOCI(ctx context.Context, source, version, index string, useHTTP bool) (ociSource, error) {
-	named, err := parseOCISource(source)
+// resolveOCIURL fetches the index of a user-provided oci:// URL by tag or digest.
+func resolveOCIURL(ctx context.Context, u *url.URL, useHTTP bool) (ociSource, error) {
+	ref, err := registry.ParseReference(u.Host + u.Path)
 	if err != nil {
 		return ociSource{}, err
 	}
-	ref := named.String()
-	_, tagged := named.(reference.Tagged)
-	_, digested := named.(reference.Digested)
-	if !tagged && !digested {
-		switch {
-		case index != "":
-			ref += "@" + index
-		case version != "":
-			ref += ":" + version
-		default:
-			return ociSource{}, fmt.Errorf("registry reference %q: missing tag or digest", ref)
-		}
+	if ref.Reference == "" {
+		return ociSource{}, errors.New("missing tag or digest")
 	}
 
-	repo, err := newRepository(ref, useHTTP)
+	repo, err := newRepository(ref.String(), useHTTP)
 	if err != nil {
 		return ociSource{}, err
 	}
@@ -188,8 +157,9 @@ func resolveOCI(ctx context.Context, source, version, index string, useHTTP bool
 	if err != nil {
 		return ociSource{}, err
 	}
+	ref.Reference = ""
 	return ociSource{
-		source:  "oci://" + reference.TrimNamed(named).String(),
+		source:  "oci://" + ref.String(),
 		version: ver,
 		index:   desc.Digest.String(),
 	}, nil
@@ -197,21 +167,31 @@ func resolveOCI(ctx context.Context, source, version, index string, useHTTP bool
 
 // ociReference returns the registry reference for downloading a resolved
 // oci:// source, pinned to the index digest, like quay.io/minikube/iso@sha256:...
-func ociReference(source string, iso Artifact) (string, error) {
-	named, err := parseOCISource(source)
+func ociReference(u *url.URL, digest string) (string, error) {
+	ref, err := registry.ParseReference(u.Host + u.Path)
 	if err != nil {
 		return "", err
 	}
-	if iso.Digests == nil || iso.Digests.Index == "" {
-		return "", fmt.Errorf("%q: missing index digest", source)
+	if ref.Reference != "" {
+		return "", fmt.Errorf("%q: unexpected tag or digest in resolved source", u)
 	}
-	return reference.TrimNamed(named).String() + "@" + iso.Digests.Index, nil
+	if digest == "" {
+		return "", fmt.Errorf("%q: missing index digest", u)
+	}
+	ref.Reference = digest
+	if err := ref.ValidateReferenceAsDigest(); err != nil {
+		return "", err
+	}
+	return ref.String(), nil
 }
 
 // downloadOCI downloads the ISO for the host architecture from a resolved
 // oci:// source to dst, verifying it against the layer digest.
-func downloadOCI(ctx context.Context, source string, iso Artifact, dst string) error {
-	ref, err := ociReference(source, iso)
+func downloadOCI(ctx context.Context, u *url.URL, iso Artifact, dst string) error {
+	if iso.Digests == nil {
+		return fmt.Errorf("%q: missing index digest", u)
+	}
+	ref, err := ociReference(u, iso.Digests.Index)
 	if err != nil {
 		return err
 	}
@@ -249,8 +229,8 @@ func downloadOCI(ctx context.Context, source string, iso Artifact, dst string) e
 	defer progress.Close()
 
 	tmpDst := dst + ".download"
+	defer os.Remove(tmpDst)
 	if err := writeVerified(tmpDst, progress, layer); err != nil {
-		os.Remove(tmpDst)
 		return err
 	}
 	return os.Rename(tmpDst, dst)

@@ -118,12 +118,19 @@ Or with the version as the tag:
 $ ./out/minikube start --iso-url=oci://quay.io/minikube/build/iso:v1.39.0-1797875850-24318
 ```
 
+If you specify both a tag and a digest (`repo:tag@digest`), minikube uses the
+digest and ignores the tag. It does not check whether the tag points to that
+digest.
+
 minikube pulls the ISO for the host architecture and caches it as
 `~/.minikube/cache/iso/<arch>/minikube-<version>-<arch>.iso`, where `<version>`
 comes from the `org.opencontainers.image.version` annotation of the image index.
 
 An existing cache file is used without checking where it came from. If you test
 another ISO with the same version, delete the cached file first.
+
+ISO pulls are anonymous. Use a public repository; private repositories that
+require credentials are not supported.
 
 For a local test registry without TLS, add `--iso-use-http`.
 

@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -30,31 +31,29 @@ import (
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"k8s.io/minikube/pkg/minikube/build"
 )
 
 // Test ISO images published for the OCI ISO design, see
 // https://github.com/kubernetes/minikube/issues/24232
-const (
-	// testOCIISORepo is the repository of the test images.
-	testOCIISORepo = "oci://quay.io/minikube/test/iso"
+var testValid = build.Artifact{
+	Version: "v1.40.0",
+	Sources: []string{"oci://quay.io/minikube/test/iso"},
+	Digests: build.Digests{
+		Index: "sha256:b86365c6eaad9bf8db0a92b807e609fdf2b34261b1e8b67c253f788623186f11",
+		Images: map[string]string{
+			"amd64": "sha256:34991dc2250a452795c8c880adf0285efa04f019cb664b1634b06e4515a9ce00",
+			"arm64": "sha256:c4e8efc346dd5add73475ea57924b8380bee7911443ef4d3ebfd1ceab5bcced3",
+		},
+	},
+}
 
-	// testOCIISOIndex is the index digest of testOCIISO.
-	testOCIISOIndex = "sha256:b86365c6eaad9bf8db0a92b807e609fdf2b34261b1e8b67c253f788623186f11"
-
-	// testOCIISO is a multi-platform index with the version annotation.
-	testOCIISO = testOCIISORepo + "@" + testOCIISOIndex
-
-	// testOCIISOVersion is the version annotation of testOCIISO.
-	testOCIISOVersion = "v1.40.0"
-
-	// testOCIISONoVersion is an older index without the version annotation.
-	testOCIISONoVersion = "oci://quay.io/minikube/test/iso@sha256:04325e94128cd43d5a52cef51d9093e1473e88eb5d30239a14705e7509aa24be"
-)
-
-// testOCIISODigests are the ISO layer digests in testOCIISO.
-var testOCIISODigests = map[string]string{
-	"amd64": "sha256:34991dc2250a452795c8c880adf0285efa04f019cb664b1634b06e4515a9ce00",
-	"arm64": "sha256:c4e8efc346dd5add73475ea57924b8380bee7911443ef4d3ebfd1ceab5bcced3",
+// testInvalid describes an older index without a version annotation.
+var testInvalid = build.Artifact{
+	Sources: []string{"oci://quay.io/minikube/test/iso"},
+	Digests: build.Digests{
+		Index: "sha256:04325e94128cd43d5a52cef51d9093e1473e88eb5d30239a14705e7509aa24be",
+	},
 }
 
 func TestPlatformDescriptor(t *testing.T) {
@@ -138,14 +137,15 @@ func TestOCIReference(t *testing.T) {
 		source string
 	}{
 		{"repository", "oci://quay.io/minikube/iso"},
-		// A tag would be resolved again by the registry, and may point to another image.
-		{"tag", "oci://quay.io/minikube/iso:v1.40.0"},
 		// url.Parse makes the scheme lowercase.
 		{"uppercase scheme", "OCI://quay.io/minikube/iso"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			iso := Artifact{Version: "v1.40.0", Sources: []string{tc.source}, Digests: &Digests{Index: index}}
-			got, err := ociReference(tc.source, iso)
+			u, err := url.Parse(tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ociReference(u, index)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -156,37 +156,26 @@ func TestOCIReference(t *testing.T) {
 	}
 }
 
-// TestOCIReferenceMissingIndex checks that an unresolved source is not
-// downloaded, since the image is not pinned to the index digest.
-func TestOCIReferenceMissingIndex(t *testing.T) {
-	iso := Artifact{Version: "v1.40.0", Sources: []string{"oci://quay.io/minikube/iso"}}
-	if got, err := ociReference(iso.Sources[0], iso); err == nil {
-		t.Errorf("ociReference() = %q, want error", got)
-	}
-}
-
-// TestArtifactResolved checks which artifacts must be resolved from the
-// registry before downloading.
-func TestArtifactResolved(t *testing.T) {
-	index := &Digests{Index: "sha256:" + sha256Hex("index")}
+func TestOCIReferenceInvalid(t *testing.T) {
+	repo := testValid.Sources[0]
+	index := "sha256:" + sha256Hex("index")
 	for _, tc := range []struct {
-		name string
-		iso  Artifact
-		want bool
+		name   string
+		source string
+		index  string
 	}{
-		{"https", Artifact{Sources: []string{"https://example.com/minikube.iso"}}, true},
-		{"file", Artifact{Sources: []string{"file:///minikube.iso"}}, true},
-		{"oci with version and index", Artifact{Version: "v1.40.0", Sources: []string{"oci://quay.io/minikube/iso"}, Digests: index}, true},
-		{"oci tag", Artifact{Sources: []string{"oci://quay.io/minikube/iso:v1.40.0"}}, false},
-		{"oci without index", Artifact{Version: "v1.40.0", Sources: []string{"oci://quay.io/minikube/iso"}}, false},
-		{"oci without version", Artifact{Sources: []string{"oci://quay.io/minikube/iso"}, Digests: index}, false},
-		// url.Parse makes the scheme lowercase.
-		{"uppercase oci", Artifact{Sources: []string{"OCI://quay.io/minikube/iso:v1.40.0"}}, false},
-		{"https and oci", Artifact{Sources: []string{"https://example.com/minikube.iso", "oci://quay.io/minikube/iso:v1.40.0"}}, false},
+		{"missing index", repo, ""},
+		{"invalid index", repo, "v1.40.0"},
+		{"tagged source", repo + ":" + testValid.Version, index},
+		{"digest in source", repo + "@" + testValid.Digests.Index, index},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.iso.Resolved(); got != tc.want {
-				t.Errorf("Resolved() = %v, want %v", got, tc.want)
+			u, err := url.Parse(tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := ociReference(u, tc.index); err == nil {
+				t.Errorf("ociReference() = %q, want error", got)
 			}
 		})
 	}
@@ -195,6 +184,7 @@ func TestArtifactResolved(t *testing.T) {
 // TestArtifactResolve checks that the version and index digest are resolved
 // from real registry sources, and that the sources are pinned to the same image.
 func TestArtifactResolve(t *testing.T) {
+	repo := testValid.Sources[0]
 	for _, tc := range []struct {
 		name    string
 		sources []string
@@ -202,31 +192,40 @@ func TestArtifactResolve(t *testing.T) {
 	}{
 		{
 			name:    "tag",
-			sources: []string{testOCIISORepo + ":" + testOCIISOVersion},
-			want:    []string{testOCIISORepo},
+			sources: []string{repo + ":" + testValid.Version},
+			want:    []string{repo},
 		},
 		{
 			name:    "digest",
-			sources: []string{testOCIISO},
-			want:    []string{testOCIISORepo},
+			sources: []string{repo + "@" + testValid.Digests.Index},
+			want:    []string{repo},
 		},
 		{
 			// All sources must be the same image.
-			name:    "multiple sources",
-			sources: []string{testOCIISORepo + ":" + testOCIISOVersion, testOCIISO},
-			want:    []string{testOCIISORepo, testOCIISORepo},
+			name: "multiple sources",
+			sources: []string{
+				repo + ":" + testValid.Version,
+				repo + "@" + testValid.Digests.Index,
+			},
+			want: []string{repo, repo},
 		},
 		{
 			// The registry does not exist, so the source is dropped.
-			name:    "first source unreachable",
-			sources: []string{"oci://registry.invalid/minikube/iso:" + testOCIISOVersion, testOCIISO},
-			want:    []string{testOCIISORepo},
+			name: "first source unreachable",
+			sources: []string{
+				"oci://registry.invalid/minikube/iso:" + testValid.Version,
+				repo + "@" + testValid.Digests.Index,
+			},
+			want: []string{repo},
 		},
 		{
 			// There is nothing to resolve for https sources.
-			name:    "https and oci",
-			sources: []string{"https://example.com/minikube.iso", testOCIISO},
-			want:    []string{"https://example.com/minikube.iso", testOCIISORepo},
+			name: "https and oci",
+			sources: []string{
+				"https://example.com/minikube.iso",
+				repo + "@" + testValid.Digests.Index,
+			},
+			want: []string{"https://example.com/minikube.iso", repo},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,48 +234,80 @@ func TestArtifactResolve(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := Artifact{
-				Version: testOCIISOVersion,
+				Version: testValid.Version,
 				Sources: tc.want,
-				Digests: &Digests{Index: testOCIISOIndex},
+				Digests: &Digests{Index: testValid.Digests.Index},
 			}
 			if !reflect.DeepEqual(iso, want) {
-				t.Errorf("Resolve() =\n%+v %+v\nwant\n%+v %+v", iso, iso.Digests, want, want.Digests)
+				t.Fatalf("Resolve() =\n%+v %+v\nwant\n%+v %+v", iso, iso.Digests, want, want.Digests)
+			}
+			// The resolved sources no longer have a tag or digest to look up.
+			if err := iso.Resolve(context.Background()); err != nil {
+				t.Fatalf("second Resolve(): %v", err)
+			}
+			if !reflect.DeepEqual(iso, want) {
+				t.Errorf("second Resolve() =\n%+v %+v\nwant\n%+v %+v", iso, iso.Digests, want, want.Digests)
 			}
 		})
 	}
 }
 
-// TestArtifactResolveInvalid checks that resolving fails if the sources are not
-// the same image, or no source can be resolved.
+func TestArtifactResolveHTTPFallback(t *testing.T) {
+	iso := Artifact{Sources: []string{
+		testInvalid.Sources[0] + "@" + testInvalid.Digests.Index,
+		testISOURL,
+	}}
+	if err := iso.Resolve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := Artifact{Sources: []string{testISOURL}}
+	if !reflect.DeepEqual(iso, want) {
+		t.Errorf("Resolve() = %+v, want %+v", iso, want)
+	}
+}
+
+func TestArtifactResolveMalformedURL(t *testing.T) {
+	iso := Artifact{Sources: []string{
+		"https://example.com/%zz",
+		testISOURL,
+	}}
+	if err := iso.Resolve(context.Background()); err == nil {
+		t.Fatal("Resolve() succeeded with a malformed URL")
+	}
+}
+
+func TestArtifactResolveDigestsWithoutVersion(t *testing.T) {
+	iso := Artifact{
+		Sources: []string{testISOURL},
+		Digests: &Digests{Image: "sha256:" + sha256Hex("image")},
+	}
+	if err := iso.Resolve(context.Background()); err == nil {
+		t.Fatal("Resolve() succeeded with digests but no version")
+	}
+}
+
+// TestArtifactResolveInvalid checks that resolving fails when no source can be resolved.
 func TestArtifactResolveInvalid(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		iso  Artifact
 	}{
 		{
-			// The image has version v1.40.0.
-			name: "version mismatch",
-			iso:  Artifact{Version: "v1.39.0", Sources: []string{testOCIISO}},
-		},
-		{
-			// The image has another index digest.
-			name: "index mismatch",
-			iso:  Artifact{Sources: []string{testOCIISO}, Digests: &Digests{Index: "sha256:" + sha256Hex("other")}},
-		},
-		{
 			// There is no version or digest to select the image.
 			name: "missing tag",
-			iso:  Artifact{Sources: []string{testOCIISORepo}},
+			iso:  Artifact{Sources: []string{testValid.Sources[0]}},
 		},
 		{
 			// The registry does not exist.
 			name: "unreachable",
-			iso:  Artifact{Sources: []string{"oci://registry.invalid/minikube/iso:" + testOCIISOVersion}},
+			iso:  Artifact{Sources: []string{"oci://registry.invalid/minikube/iso:" + testValid.Version}},
 		},
 		{
 			// The cache file cannot be named without the version annotation.
 			name: "missing version",
-			iso:  Artifact{Sources: []string{testOCIISONoVersion}},
+			iso: Artifact{Sources: []string{
+				testInvalid.Sources[0] + "@" + testInvalid.Digests.Index,
+			}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -340,18 +371,19 @@ func TestISOOCIMissingTag(t *testing.T) {
 // from a multi-platform index in a real registry, verified, and cached under
 // the version from the index annotation.
 func TestISOFromRegistry(t *testing.T) {
-	wantDigest, ok := testOCIISODigests[runtime.GOARCH]
+	wantDigest, ok := testValid.Digests.Images[runtime.GOARCH]
 	if !ok {
 		t.Skipf("skipping, the test image has no ISO for %s", runtime.GOARCH)
 	}
 	setupTestMiniHome(t)
 
-	got, err := ISO(Artifact{Sources: []string{testOCIISO}})
+	source := testValid.Sources[0] + "@" + testValid.Digests.Index
+	got, err := ISO(Artifact{Sources: []string{source}})
 	if err != nil {
-		t.Fatalf("failed to download %s: %v", testOCIISO, err)
+		t.Fatalf("failed to download %s: %v", source, err)
 	}
 
-	isoPath := isoCachePath(testOCIISOVersion)
+	isoPath := isoCachePath(testValid.Version)
 	if want := fileURI(isoPath); got != want {
 		t.Errorf("ISO() = %q, want %q", got, want)
 	}
@@ -375,7 +407,8 @@ func TestISOFromRegistry(t *testing.T) {
 func TestISOFromRegistryMissingVersion(t *testing.T) {
 	setupTestMiniHome(t)
 
-	got, err := ISO(Artifact{Sources: []string{testOCIISONoVersion}})
+	source := testInvalid.Sources[0] + "@" + testInvalid.Digests.Index
+	got, err := ISO(Artifact{Sources: []string{source}})
 	if err == nil {
 		t.Fatalf("ISO() = %q, want error", got)
 	}
