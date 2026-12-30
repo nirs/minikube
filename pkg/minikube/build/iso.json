@@ -1,0 +1,9 @@
+{
+  "version": "v1.39.0-1798884538-34",
+  "sources": [
+    "oci://quay.io/nirsof/build/iso"
+  ],
+  "digests": {
+    "index": "sha256:8ca27e16dd9edb623efaa2f2002d9ebb5b53158b244897d699bf77db65453592"
+  }
+}
